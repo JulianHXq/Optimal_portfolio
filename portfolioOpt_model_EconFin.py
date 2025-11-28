@@ -1,15 +1,9 @@
-# pipeline_bl_cf_gbm_multiperiod.py
+# pipeline_bl_cf_gbm_with_regimes.py
 """
-PIPELINE MONOLÍTICO
+PIPELINE MONOLÍTICO + MÓDULO DE RÉGIMENES
 Black-Litterman + Cornish-Fisher + Cholesky + GBM (multiperiod)
-- Descarga precios y market caps (yfinance)
-- Limpia series (winsor + clipping)
-- Prior BL (market-implied)
-- Simula retornos no-normales correlacionados con Cornish-Fisher + Cholesky (multiperiod)
-- Genera momentos simulados (mean, cov)
-- Elige momentos (sim vs hist) por criterio de escala
-- Optimiza separadamente para Colombia (rf=6%) y US (rf=3%) probando solvers
-- Grafica resultados y 200 trayectorias simuladas para ISA.CL
+Incluye run_regimes_enhanced() que reutiliza la salida base del pipeline
+y crea views por régimen (sector → activo), escala covarianzas y re-optimiza.
 NOTA: No hace backtesting ni ejecución de órdenes.
 """
 
@@ -38,12 +32,10 @@ np.random.seed(42)
 # ------------------------------
 # Utilities: limpieza y winsor
 # ------------------------------
-
 def winsorize_df(df, lower_q=0.01, upper_q=0.99):
     lo = df.quantile(lower_q)
     hi = df.quantile(upper_q)
     return df.clip(lower=lo, upper=hi, axis=1)
-
 
 def clean_prices_to_returns(prices, min_valid_frac=0.80, winsor_q=0.01, clip_bounds=(-0.5, 0.5)):
     returns = prices.pct_change()
@@ -66,7 +58,6 @@ def clean_prices_to_returns(prices, min_valid_frac=0.80, winsor_q=0.01, clip_bou
 # ------------------------------
 # Cornish–Fisher (applied per-innovation) + Cholesky + GBM (multiperiod)
 # ------------------------------
-
 def cornish_fisher_transform(z, skew, kurt_excess):
     s = skew
     k = kurt_excess
@@ -77,7 +68,6 @@ def cornish_fisher_transform(z, skew, kurt_excess):
     term_s2 = - (s**2 / 36.0) * (2.0 * z3 - 5.0 * z)
     return z + term_s + term_k + term_s2
 
-
 def simulate_multiperiod_CF_cholesky_GBM(rets_bl, cov_bl, hist_prices,
                                            n_sims=1000, horizon_years=5.0,
                                            random_state=42, plot_asset=None,
@@ -85,16 +75,10 @@ def simulate_multiperiod_CF_cholesky_GBM(rets_bl, cov_bl, hist_prices,
     """
     Multiperiod simulation using Cornish-Fisher adjusted shocks and Cholesky correlation.
     Returns:
-      - mean_sim (Series, annualized over horizon)
-      - cov_sim (DataFrame, annualized)
-      - price_paths: dict asset -> price matrix (n_steps+1 x n_sims) for assets included
-      - arith_ret_matrix: (n_assets x n_sims_total) aggregated returns over horizon (useful for moments)
-
-    Implementation notes:
-      - We simulate in steps of dt = 1/TRADING_DAYS (daily)
-      - At each step generate independent standard normals per asset and apply CF transform using
-        historical skew/kurt estimated from log-returns.
-      - Correlate those shocks with daily Cholesky of daily covariance (cov_bl / TRADING_DAYS).
+      - rets_sim_mean (Series, annualized over horizon)
+      - cov_sim_df (DataFrame, annualized approx)
+      - price_paths: dict asset -> price matrix (steps+1 x n_sims)
+      - arith_returns_over_horizon (n_assets x n_sims)
     """
     rng = np.random.default_rng(random_state)
     assets = list(rets_bl.index)
@@ -133,18 +117,14 @@ def simulate_multiperiod_CF_cholesky_GBM(rets_bl, cov_bl, hist_prices,
     sigma_annual = np.sqrt(np.clip(np.diag(cov_bl.values), 0, None))
 
     # Preallocate arrays
-    # price_paths: dict of asset -> (steps+1, n_sims) matrix
     price_paths = {a: np.zeros((steps+1, n_sims)) for a in assets}
     for i, a in enumerate(assets):
         price_paths[a][0, :] = S0[i]
 
-    # We'll store final arithmetic returns across sims (per asset)
     arith_returns_over_horizon = np.zeros((n, n_sims))
 
-    # Simulate step-by-step
-    # To avoid huge memory, simulate in chunks if n_sims large; here we simulate all at once
+    # Simulate: for memory safety, we iterate sims one-by-one (can be chunked)
     for s_idx in range(n_sims):
-        # initialize log-price for this sim
         logS = np.log(S0).copy()
         for t in range(1, steps+1):
             # generate independent normals per asset
@@ -167,9 +147,9 @@ def simulate_multiperiod_CF_cholesky_GBM(rets_bl, cov_bl, hist_prices,
             S_end = price_paths[assets[i]][-1, s_idx]
             arith_returns_over_horizon[i, s_idx] = (S_end / S_start) - 1.0
 
-    # moments from simulated arith returns aggregated over sims (these are horizon returns)
+    # moments from simulated arith returns aggregated over sims
     rets_sim_mean = pd.Series(arith_returns_over_horizon.mean(axis=1) / horizon_years, index=assets)  # annualized mean
-    cov_sim = np.cov(arith_returns_over_horizon) / (horizon_years**2)  # approximate annualized cov of annualized returns
+    cov_sim = np.cov(arith_returns_over_horizon) / (horizon_years**2)  # approximate annualized cov
     cov_sim_df = pd.DataFrame(cov_sim, index=assets, columns=assets)
 
     return rets_sim_mean, cov_sim_df, price_paths, arith_returns_over_horizon
@@ -177,12 +157,15 @@ def simulate_multiperiod_CF_cholesky_GBM(rets_bl, cov_bl, hist_prices,
 # ------------------------------
 # Run pipeline (monolithic) with separate optimizations per country
 # ------------------------------
-
 def run_pipeline(start="2020-01-01", end="2025-10-01", n_sims=1000, horizon_years=5.0,
-                 min_valid_frac=0.80, n_paths_plot=1000):
-
+                 min_valid_frac=0.80, n_paths_plot=200, colombia_subset=None):
+    """
+    Ejecuta pipeline base y devuelve dict con keys:
+      - 'results_by_country', 'rets_used', 'cov_used', 'sim_ok', 'price_paths', 'arith_ret_mat', 'prior', 'rets_bl', 'cov_bl'
+    colombia_subset: list of tickers (subset) para limitar la optimización en Colombia (opcional)
+    """
     universo = {
-        "Colombia": ["PFGRUPOARG.CL", "GRUPOARGOS.CL", "CEMARGOS.CL", "GEB.CL", "ISA.CL",  "CELSIA.CL"],#,"ECOPETROL.CL","BOGOTA.CL", "GRUPOSURA.CL",, "PROMIGAS.CL"],
+        "Colombia": ["ECOPETROL.CL", "PFGRUPOARG.CL", "GRUPOARGOS.CL", "CEMARGOS.CL", "GEB.CL", "ISA.CL", "BOGOTA.CL", "GRUPOSURA.CL", "CELSIA.CL", "PROMIGAS.CL"],
         "US": ["NVDA","MSFT","AAPL","GOOG","AMZN","META","AVGO","TSLA","ORCL","JPM","V","MA","WMT","KO","KHC","K","CMG","STZ","XOM","CAT","LLY","PFE","AWR"]
     }
     todos = [t for sub in universo.values() for t in sub]
@@ -260,12 +243,12 @@ def run_pipeline(start="2020-01-01", end="2025-10-01", n_sims=1000, horizon_year
         risk_free_rate=rf_global
     )
 
-    # Views
+    # Example views (these are additive modifiers used by BL)
     views = {
-        "PFGRUPOARG.CL": prior.get("PFGRUPOARG.CL", 0.0) - 0.03,
-        "CEMARGOS.CL":   prior.get("CEMARGOS.CL", 0.0)   - 0.02,
-        "GEB.CL":        prior.get("GEB.CL", 0.0)        - 0.01,
-        "ISA.CL":        prior.get("ISA.CL", 0.0)        - 0.01,
+        "PFGRUPOARG.CL": prior.get("PFGRUPOARG.CL", 0.0) - 0.10,
+        "CEMARGOS.CL":   prior.get("CEMARGOS.CL", 0.0)   - 0.09,
+        "GEB.CL":        prior.get("GEB.CL", 0.0)        - 0.03,
+        "ISA.CL":        prior.get("ISA.CL", 0.0)        - 0.03,
     }
     omega = np.diag([0.02**2, 0.015**2, 0.01**2, 0.01**2])
 
@@ -334,8 +317,19 @@ def run_pipeline(start="2020-01-01", end="2025-10-01", n_sims=1000, horizon_year
     results = {}
     country_rfs = {"Colombia": 0.06, "US": 0.03}
 
+    # If you want to restrict Colombia to a specific subset, pass colombia_subset list
+    colombia_default_subset = ["GEB.CL", "CELSIA.CL", "ISA.CL", "PFGRUPOARG.CL", "CEMARGOS.CL"]
+    if colombia_subset is None:
+        colombia_subset = colombia_default_subset
+
     for country, tickers in universo.items():
-        tickers_in = [t for t in tickers if t in rets_used.index]
+        # choose tickers present in rets_used
+        if country == "Colombia":
+            # restrict to subset intersection
+            tickers_in = [t for t in colombia_subset if t in rets_used.index]
+        else:
+            tickers_in = [t for t in tickers if t in rets_used.index]
+
         if len(tickers_in) == 0:
             print(f"No hay activos para optimizar en {country}")
             continue
@@ -382,39 +376,37 @@ def run_pipeline(start="2020-01-01", end="2025-10-01", n_sims=1000, horizon_year
     # ------------------
     # Plot: Histórico + Simulaciones ISA.CL (200 paths)
     # ------------------
-
     asset_plot = 'ISA.CL'
+    # safety check: price_paths variable returned by simulate function
+    try:
+        price_paths  # exist
+    except NameError:
+        price_paths = {}
 
     if asset_plot in price_paths and asset_plot in precios.columns:
-
-        # --- Datos históricos ---
         series_hist = precios[asset_plot].dropna()
-        T_hist = len(series_hist)
         fechas_hist = series_hist.index
 
-        # --- Simulaciones ---
-        mat = price_paths[asset_plot]      # shape: [n_steps , n_paths]
+        mat = price_paths[asset_plot]      # shape: [n_steps+1 , n_paths]
+        # mat shape is (steps+1, n_sims)
         n_steps = mat.shape[0]
         n_paths = mat.shape[1]
-        n_plot = min(n_paths_plot, n_paths)
+        n_plot = min(n_paths_plot, n_paths, 200)  # force max 200 for plotting
 
-        # Elegir paths aleatorios
+        # choose evenly spaced indices for plotting to avoid overlap bias
         idx = np.linspace(0, n_paths-1, n_plot, dtype=int)
 
-        # Crear eje temporal extendido
         dias_future = pd.date_range(
             start=fechas_hist[-1],
             periods=n_steps+1,
             freq='D'
-        )[1:]  # eliminar el primer día (ya es histórico)
+        )[1:]  # future dates (exclude last historical day)
 
-        # --- Gráfico ---
         plt.figure(figsize=(11, 6))
-
         # Plot histórico
         plt.plot(fechas_hist, series_hist, color='black', lw=2.2, label="Histórico")
 
-        # Plot simulaciones
+        # Plot simulated trajectories
         for j in idx:
             plt.plot(dias_future, mat[:, j], alpha=0.35, linewidth=1)
 
@@ -425,13 +417,11 @@ def run_pipeline(start="2020-01-01", end="2025-10-01", n_sims=1000, horizon_year
         plt.legend()
         plt.tight_layout()
         plt.show()
-
     else:
         print("❌ ISA.CL no disponible para graficar histórico + simulaciones.")
 
     # Additional summary plots
     plt.figure(figsize=(12,5))
-    # compare priors
     df_cmp = pd.DataFrame({
         'Prior': prior.reindex(rets_used.index),
         'BL': rets_bl.reindex(rets_used.index),
@@ -448,15 +438,211 @@ def run_pipeline(start="2020-01-01", end="2025-10-01", n_sims=1000, horizon_year
         'cov_used': cov_used,
         'sim_ok': True,
         'price_paths': price_paths,
-        'arith_ret_mat': arith_ret_mat
+        'arith_ret_mat': arith_ret_mat,
+        'prior': prior,
+        'rets_bl': rets_bl,
+        'cov_bl': cov_bl,
+        'precios': precios
     }
 
+# ============================================
+#   NUEVO MÓDULO DE REGÍMENES PARA TU PIPELINE
+# ============================================
+def run_regimes_enhanced(run_pipeline_fn,
+                        universe_override=None,
+                        country_rfs={"Colombia": 0.06, "US": 0.03},
+                        solvers_to_try=("ECOS","SCS","OSQP")):
+    """
+    Ejecuta run_pipeline_fn() base una vez, luego aplica regímenes
+    construyendo views por sector y overrides por activo,
+    escala covarianzas y re-optimiza por país.
+    Devuelve dict con resultados por régimen.
+    """
+    # 1) sector map (ajusta según universo)
+    sector_map = {
+        # US
+        "NVDA":"Tech","MSFT":"Tech","AAPL":"Tech","GOOG":"Tech","AMZN":"Tech","META":"Tech","AVGO":"Tech","TSLA":"Tech","ORCL":"Tech",
+        "BRK.B":"Financials","JPM":"Financials","V":"Financials","MA":"Financials",
+        "WMT":"Staples","KO":"Staples","KHC":"Staples","K":"Staples","CMG":"Consumer","STZ":"Consumer",
+        "XOM":"Energy","CAT":"Industrials","LLY":"Health","PFE":"Health","AWR":"Utilities",
+        # Colombia
+        "ECOPETROL.CL":"Energy","PFGRUPOARG.CL":"Industrial","GRUPOARGOS.CL":"Industrial","CEMARGOS.CL":"Industrial",
+        "GEB.CL":"Utilities","ISA.CL":"Utilities","BOGOTA.CL":"Financials","GRUPOSURA.CL":"Financials",
+        "CELSIA.CL":"Utilities","PROMIGAS.CL":"Energy"
+    }
 
+    if universe_override:
+        for country, tickers in universe_override.items():
+            for t in tickers:
+                if t not in sector_map:
+                    sector_map[t] = "Other"
+
+    # 2) Regimes: sector sensitivities + asset overrides + cov scale
+    regimes = {
+        "stagflation": {
+            "sector_sens": {
+                "Energy": 0.08, "Utilities": 0.04, "Staples": 0.03,
+                "Consumer": -0.02, "Industrials": -0.03, "Tech": -0.06,
+                "Financials": -0.02, "Health": 0.01, "Other": 0.0
+            },
+            "asset_overrides": { "KO":0.09, "WMT":0.08, "AWR":0.07, "XOM":0.10, "GEB.CL":0.05, "CELSIA.CL":0.04 },
+            "cov_scale": 1.3
+        },
+        "overheating": {
+            "sector_sens": {
+                "Energy": 0.03, "Tech": 0.06, "Consumer": 0.05,
+                "Industrials": 0.04, "Financials": 0.03, "Utilities": -0.01,
+                "Staples": -0.02, "Health": 0.0, "Other": 0.0
+            },
+            "asset_overrides": { "CMG":0.10, "STZ":0.09, "JPM":0.08, "CAT":0.07, "GRUPOARGOS.CL":0.05 },
+            "cov_scale": 1.2
+        },
+        "recesion": {
+            "sector_sens": {
+                "Health": 0.06, "Staples": 0.05, "Utilities": 0.04,
+                "Consumer": 0.02, "Financials": -0.02, "Tech": -0.08,
+                "Energy": -0.05, "Industrials": -0.06, "Other": 0.0
+            },
+            "asset_overrides": { "PFE":0.09, "WMT":0.08, "KO":0.07, "AWR":0.06, "ISA.CL":0.05, "CELSIA.CL":0.05 },
+            "cov_scale": 1.6
+        },
+        "goldilocks": {
+            "sector_sens": {
+                "Tech": 0.12, "Consumer": 0.05, "Industrials": 0.03,
+                "Financials": 0.02, "Energy": 0.01, "Utilities": 0.0, "Staples": 0.01, "Health": 0.02, "Other": 0.0
+            },
+            "asset_overrides": { "NVDA":0.13, "AAPL":0.12, "MSFT":0.11, "GOOG":0.10, "AMZN":0.08, "CMG":0.06 },
+            "cov_scale": 0.9
+        }
+    }
+
+    # 3) Ejecutar pipeline base UNA vez
+    print(">> Ejecutando run_pipeline() base para obtener momentos iniciales...")
+    salida_base = run_pipeline_fn = run_pipeline  # alias
+    salida_base = run_pipeline_fn(n_sims=500, horizon_years=5.0, n_paths_plot=200)  # base run (reduce sims si quieres)
+    rets_base = salida_base.get("rets_used")
+    cov_base = salida_base.get("cov_used")
+    price_paths = salida_base.get("price_paths", {})
+    precios = salida_base.get("precios")
+
+    if rets_base is None or cov_base is None:
+        raise RuntimeError("run_pipeline() no devolvió 'rets_used' o 'cov_used' necesarios.")
+
+    resultados_regimenes = {}
+
+    # 4) Loop sobre regímenes
+    for regime_name, regime_params in regimes.items():
+        print(f"\n===== RÉGIMEN: {regime_name} =====")
+        sector_sens = regime_params["sector_sens"]
+        overrides = regime_params.get("asset_overrides", {})
+        cov_scale = regime_params.get("cov_scale", 1.0)
+
+        # 4.a) construir views por activo a partir del sector
+        asset_views = {}
+        for asset in rets_base.index:
+            sector = sector_map.get(asset, "Other")
+            sens = sector_sens.get(sector, 0.0)
+            asset_views[asset] = sens
+
+        # aplicar overrides
+        for a, v in overrides.items():
+            asset_views[a] = v
+
+        # 4.b) ajustar momentos (no alterar base)
+        rets_adj = rets_base.copy().reindex(index=rets_base.index).fillna(0.0)
+        cov_adj = cov_base.copy().reindex(index=rets_base.index, columns=rets_base.index).fillna(0.0)
+
+        # añadir efectos (aditivos) sobre retornos anuales esperados
+        for asset, v in asset_views.items():
+            if asset in rets_adj.index:
+                rets_adj[asset] = rets_adj[asset] + v
+
+        # scale covariance
+        cov_adj = cov_adj * cov_scale
+
+        # 4.c) re-optimizar por país (usar resultados_base para lista de tickers)
+        resultados_regimenes[regime_name] = {}
+        for country in salida_base.get("results_by_country", {}).keys():
+            # Determine tickers to use: prefer the subset that was optimized in base run
+            tickers_country = []
+            if salida_base["results_by_country"].get(country) and salida_base["results_by_country"][country].get("pesos") is not None:
+                tickers_country = list(salida_base["results_by_country"][country]["pesos"].index)
+            else:
+                # fallback: infer by .CL suffix
+                tickers_country = [t for t in rets_adj.index if (t.endswith(".CL") if country=="Colombia" else not t.endswith(".CL"))]
+
+            # ensure tickers exist in rets_adj
+            tickers_country = [t for t in tickers_country if t in rets_adj.index]
+            if len(tickers_country) == 0:
+                print(f"  - {country}: no hay tickers para optimizar tras filtro.")
+                continue
+
+            rets_c = rets_adj.reindex(tickers_country).fillna(0.0)
+            cov_c = cov_adj.reindex(index=tickers_country, columns=tickers_country).fillna(0.0)
+
+            # try solvers
+            cp.settings.SOLVER_DEFAULT = solvers_to_try[0]
+            ef = None
+            weights = None
+            last_exc = None
+            for s in solvers_to_try:
+                try:
+                    cp.settings.SOLVER_DEFAULT = s
+                    ef = EfficientFrontier(rets_c, cov_c, weight_bounds=(0,1))
+                    ef.max_sharpe()
+                    weights = ef.clean_weights()
+                    break
+                except Exception as e:
+                    last_exc = e
+                    continue
+            if weights is None:
+                print(f"  ! Todos los solvers fallaron para {country} en régimen {regime_name}: {last_exc}")
+                resultados_regimenes[regime_name][country] = {"error": str(last_exc)}
+                continue
+
+            rf_country = country_rfs.get(country, 0.04)
+            perf = ef.portfolio_performance(verbose=False, risk_free_rate=rf_country)
+            peso_series = pd.Series(weights).sort_values(ascending=False)
+
+            resultados_regimenes[regime_name][country] = {
+                "weights": peso_series,
+                "performance": {
+                    "annual_return": perf[0],
+                    "annual_volatility": perf[1],
+                    "sharpe": perf[2],
+                    "rf_used": rf_country
+                },
+                "n_assets": int(len(peso_series[peso_series>0]))
+            }
+
+            top5 = peso_series.nlargest(5)
+            print(f"  -> {country}: top5 {top5.index.tolist()} | Sharpe {perf[2]:.2f} | Ret {perf[0]:.2%}")
+
+    return resultados_regimenes
+
+# ------------------------------
+# If run as script: run pipeline base then regimes
+# ------------------------------
 if __name__ == '__main__':
-    out = run_pipeline(n_sims=1000, horizon_years=5.0, n_paths_plot=1000)
-    print('\nPipeline terminado. Pesos Colombia (top 10):')
+    # run base pipeline (this will download data and simulate)
+    out = run_pipeline(n_sims=500, horizon_years=5.0, n_paths_plot=200)
+    print('\nPipeline base terminado. Pesos Colombia (top 10):')
     if 'Colombia' in out['results_by_country']:
         print(out['results_by_country']['Colombia']['pesos'].head(10))
     print('\nPesos US (top 10):')
     if 'US' in out['results_by_country']:
         print(out['results_by_country']['US']['pesos'].head(10))
+
+    # run regimes
+    print("\n\n=== Ejecutando módulo de regímenes (run_regimes_enhanced) ===")
+    regimes_res = run_regimes_enhanced(run_pipeline_fn=run_pipeline)
+    print("\nResultados por régimen (resumen):")
+    for rname, rd in regimes_res.items():
+        print(f"\n-- {rname} --")
+        for country, data in rd.items():
+            if "error" in data:
+                print(f"  {country}: ERROR {data['error']}")
+            else:
+                print(f"  {country}: top3 {data['weights'].nlargest(3).index.tolist()} | sharpe {data['performance']['sharpe']:.2f}")
+
+    print("\nScript finalizado.")
