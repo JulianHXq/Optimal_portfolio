@@ -6,7 +6,7 @@ Incluye run_regimes_enhanced() que reutiliza la salida base del pipeline
 y crea views por régimen (sector → activo), escala covarianzas y re-optimiza.
 NOTA: No hace backtesting ni ejecución de órdenes.
 """
-
+import os
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -373,53 +373,50 @@ def run_pipeline(start="2020-01-01", end="2025-10-01", n_sims=1000, horizon_year
             "perf": perf
         }
 
-    # ------------------
-    # Plot: Histórico + Simulaciones ISA.CL (200 paths)
-    # ------------------
-    asset_plot = 'ISA.CL'
-    # safety check: price_paths variable returned by simulate function
-    try:
-        price_paths  # exist
-    except NameError:
-        price_paths = {}
+        # Carpeta donde guardar gráficos
+        folder_save = r"C:\Users\User\Desktop\Econ_Financiera\Portafolio\Graficas"
+        os.makedirs(folder_save, exist_ok=True)  # crear carpeta si no existe
 
-    if asset_plot in price_paths and asset_plot in precios.columns:
-        series_hist = precios[asset_plot].dropna()
-        fechas_hist = series_hist.index
+        # Loop por cada activo disponible en price_paths
+        for asset_plot in price_paths.keys():
+            if asset_plot not in precios.columns:
+                print(f"❌ {asset_plot} no tiene datos históricos, saltando...")
+                continue
 
-        mat = price_paths[asset_plot]      # shape: [n_steps+1 , n_paths]
-        # mat shape is (steps+1, n_sims)
-        n_steps = mat.shape[0]
-        n_paths = mat.shape[1]
-        n_plot = min(n_paths_plot, n_paths, 200)  # force max 200 for plotting
+            series_hist = precios[asset_plot].dropna()
+            fechas_hist = series_hist.index
 
-        # choose evenly spaced indices for plotting to avoid overlap bias
-        idx = np.linspace(0, n_paths-1, n_plot, dtype=int)
+            mat = price_paths[asset_plot]  # shape: [n_steps+1, n_sims]
+            n_steps, n_paths = mat.shape
+            n_plot = min(n_paths_plot, n_paths, 200)  # máximo 200 paths
 
-        dias_future = pd.date_range(
-            start=fechas_hist[-1],
-            periods=n_steps+1,
-            freq='D'
-        )[1:]  # future dates (exclude last historical day)
+            idx = np.linspace(0, n_paths-1, n_plot, dtype=int)
 
-        plt.figure(figsize=(11, 6))
-        # Plot histórico
-        plt.plot(fechas_hist, series_hist, color='black', lw=2.2, label="Histórico")
+            dias_future = pd.date_range(
+                start=fechas_hist[-1],
+                periods=n_steps+1,
+                freq='D'
+            )[1:]  # excluir último día histórico
 
-        # Plot simulated trajectories
-        for j in idx:
-            plt.plot(dias_future, mat[:, j], alpha=0.35, linewidth=1)
+            plt.figure(figsize=(11, 6))
+            # Histórico
+            plt.plot(fechas_hist, series_hist, color='black', lw=2.2, label="Histórico")
+            # Trayectorias simuladas
+            for j in idx:
+                plt.plot(dias_future, mat[:, j], alpha=0.35, linewidth=1)
 
-        plt.title(f"ISA.CL – Histórico + {n_plot} trayectorias simuladas a {horizon_years} años")
-        plt.xlabel("Fecha")
-        plt.ylabel("Precio")
-        plt.grid(True, alpha=0.3)
-        plt.legend()
-        plt.tight_layout()
-        plt.show()
-    else:
-        print("❌ ISA.CL no disponible para graficar histórico + simulaciones.")
+            plt.title(f"{asset_plot} – Histórico + {n_plot} trayectorias simuladas a {horizon_years} años")
+            plt.xlabel("Fecha")
+            plt.ylabel("Precio")
+            plt.grid(True, alpha=0.3)
+            plt.legend()
+            plt.tight_layout()
 
+            # Guardar gráfico
+            save_path = os.path.join(folder_save, f"{asset_plot}_simulaciones.png")
+            plt.savefig(save_path, dpi=150)
+            plt.close()
+            print(f"✔ Gráfico guardado: {save_path}")
     # Additional summary plots
     plt.figure(figsize=(12,5))
     df_cmp = pd.DataFrame({
@@ -604,6 +601,16 @@ def run_regimes_enhanced(run_pipeline_fn,
             perf = ef.portfolio_performance(verbose=False, risk_free_rate=rf_country)
             peso_series = pd.Series(weights).sort_values(ascending=False)
 
+            # ------------------------------
+            # Guardar ponderaciones por régimen y país
+            # ------------------------------
+            folder_weights = r"C:\Users\User\Desktop\Econ_Financiera\Portafolio\Ponderaciones_Regimenes"
+            os.makedirs(folder_weights, exist_ok=True)
+
+            save_path_weights = os.path.join(folder_weights, f"{regime_name}_{country}_weights.csv")
+            peso_series.to_csv(save_path_weights, header=True)
+            print(f"✔ Pesos guardados: {save_path_weights}")
+            
             resultados_regimenes[regime_name][country] = {
                 "weights": peso_series,
                 "performance": {
@@ -625,7 +632,7 @@ def run_regimes_enhanced(run_pipeline_fn,
 # ------------------------------
 if __name__ == '__main__':
     # run base pipeline (this will download data and simulate)
-    out = run_pipeline(n_sims=500, horizon_years=5.0, n_paths_plot=200)
+    out = run_pipeline(n_sims=1000, horizon_years=5.0, n_paths_plot=1000)
     print('\nPipeline base terminado. Pesos Colombia (top 10):')
     if 'Colombia' in out['results_by_country']:
         print(out['results_by_country']['Colombia']['pesos'].head(10))
